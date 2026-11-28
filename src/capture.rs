@@ -90,7 +90,7 @@ impl Capturer {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize)]
 pub enum CaptureMode {
     /// zrzut przez GPU/kompozytor (ScreenCaptureKit / DXGI) — mniej CPU, klatki tylko przy zmianie
     Gpu,
@@ -263,4 +263,75 @@ pub fn pick_region() -> Result<Region> {
         h: (y1 - y2).unsigned_abs().max(1),
     };
     Ok(r)
+}
+
+#[derive(Clone, Debug)]
+pub struct MonitorInfo {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub primary: bool,
+}
+
+pub fn monitor_infos() -> Vec<MonitorInfo> {
+    Monitor::all()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| MonitorInfo {
+            name: m.name().unwrap_or_default(),
+            x: m.x().unwrap_or(0),
+            y: m.y().unwrap_or(0),
+            w: m.width().unwrap_or(0),
+            h: m.height().unwrap_or(0),
+            primary: m.is_primary().unwrap_or(false),
+        })
+        .collect()
+}
+
+/// Full screenshot of one monitor (for the GUI region picker).
+pub fn grab_monitor(info: &MonitorInfo) -> Result<RgbaImage> {
+    let m = Monitor::from_point(info.x + 1, info.y + 1)?;
+    Ok(m.capture_image()?)
+}
+
+#[derive(Clone, Debug)]
+pub struct WindowInfo {
+    pub app: String,
+    pub title: String,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl WindowInfo {
+    pub fn label(&self) -> String {
+        if self.title.is_empty() {
+            self.app.clone()
+        } else {
+            format!("{} — {}", self.app, self.title)
+        }
+    }
+    /// query used to find it again (title is more specific than app name)
+    pub fn query(&self) -> String {
+        if self.title.is_empty() { self.app.clone() } else { self.title.clone() }
+    }
+}
+
+pub fn window_infos() -> Vec<WindowInfo> {
+    const SKIP: [&str; 5] = ["Window Server", "Dock", "WindowManager", "Centrum powiadomień", "Notification Center"];
+    let mut v: Vec<WindowInfo> = xcap::Window::all()
+        .unwrap_or_default()
+        .iter()
+        .filter(|w| !w.is_minimized().unwrap_or(true))
+        .map(|w| WindowInfo {
+            app: w.app_name().unwrap_or_default(),
+            title: w.title().unwrap_or_default(),
+            w: w.width().unwrap_or(0),
+            h: w.height().unwrap_or(0),
+        })
+        .filter(|w| w.w >= 200 && w.h >= 100 && !SKIP.contains(&w.app.as_str()))
+        .collect();
+    v.dedup_by(|a, b| a.label() == b.label());
+    v
 }

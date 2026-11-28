@@ -66,6 +66,18 @@ Najlepszy model docelowy to hybryda: biblioteka plików, gdy jest dopasowanie, a
 Darmowy Edge „Read Aloud” odpada: Microsoft zabezpieczył endpoint zaciemnionym tokenem (Sec-MS-GEC v2),
 a prototyp go nie obchodzi.
 
+## Okno programu (GUI)
+
+Uruchom bez argumentów (`gamereader-rs` albo dwuklik na `.exe`):
+
+- **Co czytać:** „Fragment ekranu” → *Zaznacz obszar na ekranie* (okno się chowa, robi zrzut, a potem na pełnym ekranie przeciągasz ramkę) albo „Okno gry” → wybór okna z listy i opcjonalnie *Zaznacz obszar w oknie*.
+- **Zrzut:** GPU / CPU.
+- **Głos:** System / Piper / OpenAI / ElevenLabs, głos, tempo, język.
+- **Czytanie:** interwał, stabilność (napisy literka po literce), czułość zmian, usuwanie imion, powiększenie.
+- **Biblioteka starego GameReadera:** plik dialogów, folder audio, imiona, wczytanie presetu `.json`.
+- **Start / Stop / Powtórz / Przerwij mowę**, podgląd tego, co widzi program, rozpoznany tekst i dziennik z czasami.
+- Ustawienia zapisują się same.
+
 ## Komendy
 
 ```bash

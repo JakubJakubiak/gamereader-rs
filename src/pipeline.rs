@@ -54,6 +54,8 @@ pub struct Pipeline {
     pub frames: Arc<AtomicU64>,
     pub dropped: Arc<AtomicU64>,
     pub cap_times: Arc<Mutex<Vec<f64>>>,
+    /// newest captured frame (for GUI preview)
+    pub last_frame: Arc<Mutex<Option<Arc<RgbaImage>>>>,
     pub ocr_desc: String,
     pub warmup_ms: f64,
     stop: Arc<AtomicBool>,
@@ -70,13 +72,21 @@ impl Pipeline {
         let frames = Arc::new(AtomicU64::new(0));
         let dropped = Arc::new(AtomicU64::new(0));
         let cap_times = Arc::new(Mutex::new(Vec::with_capacity(4096)));
+        let last_frame: Arc<Mutex<Option<Arc<RgbaImage>>>> = Arc::new(Mutex::new(None));
         let (res_tx, res_rx) = channel::<OcrResult>();
         let (ready_tx, ready_rx) = channel::<Result<(String, f64)>>();
 
         // ---------------------------------------------------------------- capture thread
         let cap_handle = {
-            let (slot, stop, want_more, frames, dropped, cap_times) =
-                (slot.clone(), stop.clone(), want_more.clone(), frames.clone(), dropped.clone(), cap_times.clone());
+            let (slot, stop, want_more, frames, dropped, cap_times, last_frame) = (
+                slot.clone(),
+                stop.clone(),
+                want_more.clone(),
+                frames.clone(),
+                dropped.clone(),
+                cap_times.clone(),
+                last_frame.clone(),
+            );
             let (cap_ready_tx, cap_ready_rx) = channel::<Result<()>>();
             let h = std::thread::Builder::new().name("capture".into()).spawn(move || {
                 let src = match spec {
@@ -146,6 +156,9 @@ impl Pipeline {
                             let ch = prev.as_ref().map_or(true, |p| thumb_diff(p, &th) > diff);
                             prev = Some(th);
                             last = Some(img.clone());
+                            if let Ok(mut g) = last_frame.lock() {
+                                *g = Some(img.clone());
+                            }
                             ch
                         } else {
                             false
@@ -238,6 +251,7 @@ impl Pipeline {
             frames,
             dropped,
             cap_times,
+            last_frame,
             ocr_desc,
             warmup_ms,
             stop,

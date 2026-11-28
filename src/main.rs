@@ -1,4 +1,6 @@
 mod capture;
+mod engine;
+mod gui;
 mod library;
 mod ocr;
 mod pipeline;
@@ -7,9 +9,10 @@ mod tts;
 use anyhow::{bail, Context, Result};
 use capture::{CaptureMode, Capturer, Region};
 use clap::{Args, Parser, Subcommand};
-use library::{is_garbage, normalize_ws, ratio, remove_character_name, Library, Preset};
+use library::Preset;
 use ocr::{join_lines, Ocr, OcrOptions};
-use pipeline::{FrameSpec, Pipeline};
+use pipeline::FrameSpec;
+use engine::{ReadEvent, Reader, ReaderConfig, Stats};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -19,12 +22,15 @@ use tts::{pump, Backend, Speaker, Ticket, TtsConfig};
 #[derive(Parser)]
 #[command(name = "gamereader-rs", version, about = "Prototyp: czytanie tekstu z ekranu gry na żywo (OCR + TTS) z pomiarem opóźnień")]
 struct Cli {
+    /// bez komendy = okno programu (GUI)
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Okno programu (domyślne)
+    Gui,
     /// Lista monitorów i ich współrzędnych
     Monitors,
     /// Lista okien (do --window)
@@ -186,34 +192,6 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-struct Stats(Vec<f64>);
-impl Stats {
-    fn sorted(&self) -> Vec<f64> {
-        let mut v = self.0.clone();
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        v
-    }
-    fn fmt(&self) -> String {
-        if self.0.is_empty() {
-            return "brak".into();
-        }
-        let v = self.sorted();
-        let p = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
-        format!(
-            "mediana {:>6.1} ms | min {:>6.1} | p90 {:>6.1} | max {:>6.1} (n={})",
-            p(0.5),
-            v[0],
-            p(0.9),
-            v[v.len() - 1],
-            v.len()
-        )
-    }
-    fn median(&self) -> Option<f64> {
-        let v = self.sorted();
-        v.get(v.len() / 2).copied()
-    }
-}
-
 fn load_image(src: &SourceArgs) -> Result<(image::RgbaImage, Option<Capturer>)> {
     if let Some(p) = src.image.first() {
         let img = image::open(p).with_context(|| format!("open {}", p.display()))?.to_rgba8();
@@ -278,7 +256,9 @@ fn speak_runs(cfg: TtsConfig, text: &str, runs: usize, full: bool) -> Result<(St
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    match cli.cmd {
+    let Some(cmd) = cli.cmd else { return gui::run() };
+    match cmd {
+        Cmd::Gui => return gui::run(),
         Cmd::Monitors => capture::list_monitors()?,
         Cmd::Windows => capture::list_windows()?,
         Cmd::Pick => {
@@ -452,40 +432,6 @@ struct WatchOpts {
     max_events: Option<u64>,
 }
 
-struct FilePlayer {
-    _sink: rodio::MixerDeviceSink,
-    player: rodio::Player,
-}
-
-impl FilePlayer {
-    fn new() -> Result<Self> {
-        let sink = rodio::DeviceSinkBuilder::open_default_sink()?;
-        let player = rodio::Player::connect_new(sink.mixer());
-        Ok(Self { _sink: sink, player })
-    }
-    fn play(&self, p: &std::path::Path) -> Result<()> {
-        let f = std::fs::File::open(p)?;
-        let dec = rodio::Decoder::try_from(f).map_err(|e| anyhow::anyhow!("{e}"))?;
-        self.player.clear();
-        self.player.append(dec);
-        self.player.play();
-        Ok(())
-    }
-    fn stop(&self) {
-        self.player.clear();
-        self.player.play();
-    }
-}
-
-struct Pending {
-    ticket: Ticket,
-    no: u64,
-    t0: Instant,
-    cap_ms: f64,
-    ocr_ms: f64,
-    text: String,
-}
-
 fn watch(o: WatchOpts) -> Result<()> {
     let preset = match &o.preset {
         Some(p) => Some(Preset::load(p)?),
@@ -507,12 +453,6 @@ fn watch(o: WatchOpts) -> Result<()> {
         || names_file.is_some()
         || preset.as_ref().and_then(|p| p.ENABLE_REMOVE_CHARACTER_NAME).unwrap_or(false);
 
-    let mut lib = match &text_file {
-        Some(t) => Some(Library::load(t, names_file.as_deref(), audio_dir.as_deref())?),
-        None => None,
-    };
-    let names: Vec<String> = lib.as_ref().map(|l| l.names.clone()).unwrap_or_default();
-
     let (spec, src_desc) = if !o.src.image.is_empty() {
         let imgs = o
             .src
@@ -531,24 +471,23 @@ fn watch(o: WatchOpts) -> Result<()> {
         let mode = o.src.capture;
         (FrameSpec::Screen { region, mode }, format!("ekran {region} ({mode:?})"))
     };
-    // TTS first: the OCR warm-up below is the slow part and must not count as a first event
-    let mut speaker = Speaker::new(o.tts.cfg())?;
-    let files = if lib.is_some() { Some(FilePlayer::new()?) } else { None };
-    let mut pipe = Pipeline::start(spec, o.ocr.opts(), interval, o.diff)?;
-
-    println!(
-        "Źródło: {src_desc}, interwał {} ms, stabilność {} | wątki: zrzut + OCR + główny (głos)",
-        interval.as_millis(),
-        o.stable
-    );
-    println!("OCR: {} (rozgrzewka {:.0} ms)", pipe.ocr_desc, pipe.warmup_ms);
-    println!("TTS: {}", speaker.describe());
-    if let Some(l) = &lib {
-        println!(
-            "Biblioteka: {} linii, audio: {}",
-            l.len(),
-            audio_dir.as_ref().map(|p| p.display().to_string()).unwrap_or("-".into())
-        );
+    let mut reader = Reader::start(ReaderConfig {
+        source: spec,
+        source_desc: src_desc,
+        interval,
+        diff: o.diff,
+        stable: o.stable,
+        strip_names,
+        no_fallback: o.no_fallback,
+        ocr: o.ocr.opts(),
+        tts: o.tts.cfg(),
+        text_file,
+        audio_dir,
+        names_file,
+        debug: std::env::var("GRR_DEBUG").is_ok(),
+    })?;
+    for h in &reader.header {
+        println!("{h}");
     }
     println!("Ctrl+C = koniec i podsumowanie.\n");
 
@@ -557,111 +496,22 @@ fn watch(o: WatchOpts) -> Result<()> {
         let s = stop.clone();
         ctrlc::set_handler(move || s.store(true, Ordering::SeqCst)).ok();
     }
-
-    let debug = std::env::var("GRR_DEBUG").is_ok();
-    let mut candidate: Option<(String, u32)> = None;
-    let mut last_spoken = String::new();
-    let mut pending: Vec<Pending> = vec![];
-    let (mut st_ocr, mut st_queue, mut st_tts, mut st_total) =
-        (Stats(vec![]), Stats(vec![]), Stats(vec![]), Stats(vec![]));
-    let mut ocr_calls = 0u64;
-    let mut event_no = 0u64;
     let mut reported = 0u64;
     let mut stop_at: Option<Instant> = None;
-
     while !stop.load(Ordering::SeqCst) {
-        if let Some(t) = stop_at {
-            if Instant::now() >= t {
-                break;
+        if stop_at.is_some_and(|t| Instant::now() >= t) {
+            break;
+        }
+        for e in reader.tick() {
+            match &e {
+                ReadEvent::Debug(_) => eprintln!("{}", e.line()),
+                ReadEvent::Tts { .. } | ReadEvent::File { .. } => {
+                    reported += 1;
+                    println!("{}", e.line());
+                }
+                _ => println!("{}", e.line()),
             }
         }
-        while let Ok(r) = pipe.rx.try_recv() {
-            let (t0, cap_ms, ocr_ms) = (r.t0, r.cap_ms, r.ocr_ms);
-            st_ocr.0.push(ocr_ms);
-            st_queue.0.push(r.queue_ms);
-            ocr_calls += 1;
-            let mut text = normalize_ws(&join_lines(&r.lines));
-            if strip_names {
-                text = remove_character_name(&text, &names);
-            }
-            if debug {
-                eprintln!("  [debug] changed={} kolejka {:.0} ms ocr {ocr_ms:.0} ms «{text}»", r.changed, r.queue_ms);
-            }
-            if text.is_empty() || is_garbage(&text) {
-                candidate = None;
-                continue;
-            }
-            let n = match &candidate {
-                Some((c, n)) if *c == text => n + 1, // identical read = text stopped changing
-                _ => 1,
-            };
-            candidate = Some((text.clone(), n));
-            if n != o.stable || ratio(&text, &last_spoken) >= 92.0 {
-                continue;
-            }
-            last_spoken = text.clone();
-            event_no += 1;
-            let mut handled = false;
-            if let Some(l) = lib.as_mut() {
-                if let Some(m) = l.find(&text) {
-                    if let Some(a) = &m.audio {
-                        speaker.stop();
-                        files.as_ref().unwrap().play(a)?;
-                        let total = ms(t0.elapsed());
-                        println!(
-                            "[{event_no}] PLIK linia {} ({:.0}%) | zrzut {:.0} ms | OCR {:.0} ms | razem {:.0} ms  «{}»",
-                            m.index + 1,
-                            m.score,
-                            cap_ms,
-                            ocr_ms,
-                            total,
-                            m.line
-                        );
-                        st_total.0.push(total);
-                        reported += 1;
-                        handled = true;
-                    }
-                }
-                if !handled && o.no_fallback {
-                    println!("[{event_no}] brak dopasowania w bibliotece: «{text}»");
-                    handled = true;
-                }
-            }
-            if !handled {
-                if let Some(f) = &files {
-                    f.stop();
-                }
-                let ticket = speaker.speak(&text)?;
-                pending.clear(); // the new utterance interrupted the old one
-                pending.push(Pending { ticket, no: event_no, t0, cap_ms, ocr_ms, text });
-            }
-        }
-        // ask the capture thread for re-reads while the text is not yet stable
-        pipe.want_more.store(candidate.as_ref().is_some_and(|c| c.1 < o.stable), Ordering::Relaxed);
-
-        for p in pending.iter_mut() {
-            p.ticket.poll();
-        }
-        pending.retain_mut(|p| {
-            if let Some(e) = &p.ticket.error {
-                println!("[{}] TTS błąd: {e}", p.no);
-                return false;
-            }
-            if let Some(fa) = p.ticket.first_audio {
-                let tts_ms = p.ticket.first_audio_ms().unwrap_or(0.0);
-                let total = ms(fa - p.t0);
-                st_tts.0.push(tts_ms);
-                st_total.0.push(total);
-                reported += 1;
-                println!(
-                    "[{}] TTS | zrzut {:.0} ms | OCR {:.0} ms | TTS->dźwięk {:.0} ms | razem {:.0} ms  «{}»",
-                    p.no, p.cap_ms, p.ocr_ms, tts_ms, total, p.text
-                );
-                return false;
-            }
-            true
-        });
-
         if let Some(max) = o.max_events {
             if reported >= max && stop_at.is_none() {
                 stop_at = Some(Instant::now() + Duration::from_secs(3)); // let the last line play a bit
@@ -670,28 +520,6 @@ fn watch(o: WatchOpts) -> Result<()> {
         // main thread only reacts to results and keeps the OS run loop alive
         pump(Duration::from_millis(2));
     }
-    pipe.shutdown();
-    let st_cap = Stats(pipe.cap_times.lock().unwrap().clone());
-    let frames = pipe.frames.load(Ordering::Relaxed);
-
-    println!("\n== Podsumowanie ==");
-    println!(
-        "klatek {frames}, wywołań OCR {ocr_calls} (reszta pominięta przez diff klatek), zastąpionych nowszą klatką {}",
-        pipe.dropped.load(Ordering::Relaxed)
-    );
-    println!("zrzut        {}", st_cap.fmt());
-    println!("kolejka OCR  {}", st_queue.fmt());
-    println!("OCR          {}", st_ocr.fmt());
-    println!("TTS->dźwięk  {}", st_tts.fmt());
-    println!("razem        {}", st_total.fmt());
-    println!(
-        "(do 'razem' doliczyć średnio ~{} ms oczekiwania na następny zrzut po pojawieniu się tekstu{})",
-        interval.as_millis() / 2,
-        if o.stable > 1 {
-            format!(" + {} ms za stabilność", (o.stable - 1) as u128 * interval.as_millis())
-        } else {
-            String::new()
-        }
-    );
+    println!("\n{}", reader.summary());
     Ok(())
 }
