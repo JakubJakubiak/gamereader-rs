@@ -23,13 +23,15 @@ zrzut obszaru (xcap) ──► diff klatki (miniatura 96px; brak zmian = brak OC
 
 | Etap | Czas |
 |---|---|
-| OCR linii dialogu 1400×200 (Vision, accurate) | **~30 ms** na spokojnej maszynie; 70–140 ms przy load 17 + Low Power Mode |
+| OCR linii dialogu (Vision, accurate) | **30–55 ms** na spokojnej maszynie; 70–140 ms przy load 17 + Low Power Mode |
 | OCR `--fast` | ~9–35 ms, ale **gubi polskie znaki** (ę→¢, ł→l) — nie nadaje się do PL |
 | Pierwsze wywołanie OCR | jednorazowo do kilku s (ładowanie modelu), potem ~100–300 ms → robimy rozgrzewkę na starcie |
 | Głos systemowy (Zosia) → start mowy | **1–12 ms** (zdarzenie startu z systemu; synteza >10× szybsza niż czas mowy) |
 | Plik z biblioteki → start | < 5 ms |
 | Pętla `watch` (replay obrazów), tekst → głos | **60–130 ms** (+ średnio ~50 ms czekania na kolejny zrzut przy interwale 100 ms) |
-| Zrzut ekranu | nie zmierzono — ekran był zablokowany (do zrobienia: `bench --region ...`) |
+| Zrzut obszaru 920×170 pt (1840×340 px Retina) | **13–26 ms** |
+| **Żywy ekran (Chrome + `fake_game.html`), `watch`** | **59–79 ms, mediana 65 ms** od klatki do głosu (+ ~50 ms na interwał) |
+| Napisy literka po literce, `--stable 2` | ~70 ms po dopisaniu ostatniej litery + 1 interwał (100 ms) |
 
 Wniosek wstępny: **lokalny łańcuch OCR + TTS mieści się w ~100–200 ms**, czyli dla człowieka praktycznie
 od razu. Wcześniej nagrane pliki nie są potrzebne do szybkości — dają tylko **lepszy głos** (aktor/AI premium).

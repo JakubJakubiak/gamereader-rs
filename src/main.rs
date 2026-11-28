@@ -97,7 +97,7 @@ enum Cmd {
         #[arg(long, default_value_t = 1)]
         stable: u32,
         /// próg zmiany klatki (średnia różnica jasności 0-255); poniżej = brak OCR
-        #[arg(long, default_value_t = 1.5)]
+        #[arg(long, default_value_t = 0.8)]
         diff: f32,
         /// usuwaj prefiks "Imię:" z tekstu
         #[arg(long)]
@@ -542,6 +542,7 @@ fn watch(o: WatchOpts) -> Result<()> {
         ctrlc::set_handler(move || s.store(true, Ordering::SeqCst)).ok();
     }
 
+    let debug = std::env::var("GRR_DEBUG").is_ok();
     let mut prev_thumb: Option<Vec<u8>> = None;
     let mut candidate: Option<(String, u32)> = None;
     let mut last_spoken = String::new();
@@ -586,11 +587,14 @@ fn watch(o: WatchOpts) -> Result<()> {
             if strip_names {
                 text = remove_character_name(&text, &names);
             }
+            if debug {
+                eprintln!("  [debug] changed={changed} ocr {ocr_ms:.0} ms «{text}»");
+            }
             if text.is_empty() || is_garbage(&text) {
                 candidate = None;
             } else {
                 let n = match &candidate {
-                    Some((c, n)) if ratio(c, &text) >= 95.0 => n + 1,
+                    Some((c, n)) if *c == text => n + 1, // identical read = text stopped changing
                     _ => 1,
                 };
                 candidate = Some((text.clone(), n));

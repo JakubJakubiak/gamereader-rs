@@ -93,24 +93,32 @@ pub fn list_monitors() -> Result<()> {
     Ok(())
 }
 
-/// Tiny grayscale thumbnail used for cheap frame diffing (skip OCR when nothing changed).
+/// Small grayscale thumbnail (block-averaged, so thin glyph strokes still count) used for
+/// cheap frame diffing: skip OCR when nothing changed.
 pub fn thumbnail(img: &RgbaImage) -> Vec<u8> {
-    const TW: u32 = 96;
+    const TW: u32 = 160;
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
         return vec![];
     }
-    let th = ((h as u64 * TW as u64) / w as u64).clamp(4, 96) as u32;
-    let mut out = Vec::with_capacity((TW * th) as usize);
-    for ty in 0..th {
-        let y = (ty * h / th).min(h - 1);
-        for tx in 0..TW {
-            let x = (tx * w / TW).min(w - 1);
-            let p = img.get_pixel(x, y).0;
-            out.push(((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as u8);
+    let tw = TW.min(w);
+    let th = ((h as u64 * tw as u64) / w as u64).clamp(1, 160) as u32;
+    let mut sum = vec![0u32; (tw * th) as usize];
+    let mut cnt = vec![0u32; (tw * th) as usize];
+    let raw = img.as_raw();
+    for y in 0..h {
+        let ty = (y * th / h) as usize;
+        let row = (y * w * 4) as usize;
+        for x in 0..w {
+            let tx = (x * tw / w) as usize;
+            let i = row + (x * 4) as usize;
+            let l = (raw[i] as u32 * 77 + raw[i + 1] as u32 * 150 + raw[i + 2] as u32 * 29) >> 8;
+            let k = ty * tw as usize + tx;
+            sum[k] += l;
+            cnt[k] += 1;
         }
     }
-    out
+    sum.iter().zip(&cnt).map(|(s, c)| (s / (*c).max(1)) as u8).collect()
 }
 
 /// Mean absolute difference of two thumbnails (0..255).
