@@ -1,0 +1,35 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: gamereader-rs.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            exe: gamereader-rs
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --target ${{ matrix.target }}
+      - name: OCR smoke test on sample images
+        run: cargo run --release --target ${{ matrix.target }} -- ocr --image testdata/dialog2.png --runs 5
+        continue-on-error: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gamereader-rs-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/${{ matrix.exe }}
+            testdata/*.png
+            testdata/*.txt
+            tools/fake_game.html
