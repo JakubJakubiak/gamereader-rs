@@ -2,6 +2,7 @@ name: build
 on:
   push:
   workflow_dispatch:
+
 jobs:
   build:
     strategy:
@@ -11,9 +12,11 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             exe: gamereader-rs.exe
+            pkg: windows-x64
           - os: macos-latest
             target: aarch64-apple-darwin
             exe: gamereader-rs
+            pkg: macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -25,11 +28,41 @@ jobs:
       - name: OCR smoke test on sample images
         run: cargo run --release --target ${{ matrix.target }} -- ocr --image testdata/dialog2.png --runs 5
         continue-on-error: true
+      - name: Package
+        shell: bash
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          case "$GITHUB_REF" in refs/tags/v*) ;; *) VER="dev-${GITHUB_SHA::7}";; esac
+          DIR="pkg/GameReader-rs"
+          mkdir -p "$DIR"
+          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" "$DIR/"
+          cp -R testdata tools "$DIR/"
+          cp "packaging/CZYTAJ-${{ matrix.pkg }}.txt" "$DIR/CZYTAJ.txt"
+          ZIP="GameReader-rs-${VER}-${{ matrix.pkg }}.zip"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            (cd pkg && 7z a -tzip "../$ZIP" GameReader-rs >/dev/null)
+          else
+            (cd pkg && zip -qry "../$ZIP" GameReader-rs)
+          fi
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
-          name: gamereader-rs-${{ matrix.target }}
-          path: |
-            target/${{ matrix.target }}/release/${{ matrix.exe }}
-            testdata/*.png
-            testdata/*.txt
-            tools/fake_game.html
+          name: gamereader-rs-${{ matrix.pkg }}
+          path: ${{ env.ZIP }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*.zip
+          prerelease: true
+          generate_release_notes: true
