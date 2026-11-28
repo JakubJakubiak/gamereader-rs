@@ -106,10 +106,11 @@ pub fn thumbnail(img: &RgbaImage) -> Vec<u8> {
     let mut sum = vec![0u32; (tw * th) as usize];
     let mut cnt = vec![0u32; (tw * th) as usize];
     let raw = img.as_raw();
-    for y in 0..h {
+    // every 2nd pixel in both axes: 4x less work, glyph strokes (>= 2 px) still contribute
+    for y in (0..h).step_by(2) {
         let ty = (y * th / h) as usize;
         let row = (y * w * 4) as usize;
-        for x in 0..w {
+        for x in (0..w).step_by(2) {
             let tx = (x * tw / w) as usize;
             let i = row + (x * 4) as usize;
             let l = (raw[i] as u32 * 77 + raw[i + 1] as u32 * 150 + raw[i + 2] as u32 * 29) >> 8;

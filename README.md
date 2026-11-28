@@ -4,7 +4,26 @@ Prototyp w Ruście: **czyta tekst z ekranu gry i mówi go na żywo** (OCR → TT
 Cel: sprawdzić, czy synteza na żywo ma sens, czy trzeba mieć wcześniej nagrane pliki jak w [GameReader](https://gamereader.pl/biblioteka).
 Ma też **tryb zgodności ze starymi bibliotekami GameReadera** (plik dialogów + `output1 (N).ogg`).
 
+## Zasady projektu
+
+- **Wielowątkowość i optymalizacja zawsze** (polecenie z 2026-11-28): nic nie blokuje gry ani pętli
+  głosu, każdy wolny etap ma własny wątek, a pracę wykonuje się tylko wtedy, gdy trzeba (diff klatek zamiast stałego OCR).
+- Mierzymy przed i po każdej optymalizacji (`bench`, podsumowanie `watch`), zamiast zgadywać.
+
 ## Jak działa
+
+Potok wątków (`src/pipeline.rs`):
+
+```
+[wątek zrzutu]  co 50 ms zrzut + miniatura (co 2. piksel, średnia bloków) → zmiana?
+      ▼  slot "najnowsza klatka" (nowsza zastępuje nieprzetworzoną starszą)
+[wątek OCR]     silnik OCR żyje tylko w tym wątku
+      ▼  kanał mpsc
+[wątek główny]  logika tekstu, biblioteka, głos, pętla systemowa (callbacki mowy na macOS)
+[wątki API]     OpenAI / ElevenLabs / Piper: strumień audio, przerywany przy nowej kwestii
+```
+
+Przepływ danych:
 
 ```
 zrzut obszaru (xcap) ──► diff klatki (miniatura 96px; brak zmian = brak OCR)
@@ -31,6 +50,8 @@ zrzut obszaru (xcap) ──► diff klatki (miniatura 96px; brak zmian = brak OC
 | Pętla `watch` (replay obrazów), tekst → głos | **60–130 ms** (+ średnio ~50 ms czekania na kolejny zrzut przy interwale 100 ms) |
 | Zrzut obszaru 920×170 pt (1840×340 px Retina) | **13–26 ms** |
 | **Żywy ekran (Chrome + `fake_game.html`), `watch`** | **59–79 ms, mediana 65 ms** od klatki do głosu (+ ~50 ms na interwał) |
+| **Potok wątków (interwał 50 ms), żywy ekran** | **52–74 ms, mediana 71 ms**, +~25 ms czekania na zrzut; ~18 kl./s, **~7,5% jednego rdzenia** |
+| Zmniejszanie obrazu przed OCR | nie pomaga (Vision ~40–50 ms niezależnie od skali) |
 | Napisy literka po literce, `--stable 2` | ~70 ms po dopisaniu ostatniej litery + 1 interwał (100 ms) |
 
 Wniosek wstępny: **lokalny łańcuch OCR + TTS mieści się w ~100–200 ms**, czyli dla człowieka praktycznie

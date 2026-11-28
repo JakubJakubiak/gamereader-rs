@@ -1,6 +1,7 @@
 mod capture;
 mod library;
 mod ocr;
+mod pipeline;
 mod tts;
 
 use anyhow::{bail, Context, Result};
@@ -8,6 +9,7 @@ use capture::{Capturer, Region};
 use clap::{Args, Parser, Subcommand};
 use library::{is_garbage, normalize_ws, ratio, remove_character_name, Library, Preset};
 use ocr::{join_lines, Ocr, OcrOptions};
+use pipeline::{FrameSpec, Pipeline};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -90,8 +92,8 @@ enum Cmd {
         /// plik imion postaci
         #[arg(long)]
         names_file: Option<PathBuf>,
-        /// co ile ms robić zrzut
-        #[arg(long, default_value_t = 100)]
+        /// co ile ms robić zrzut (wątek zrzutu nie czeka na OCR)
+        #[arg(long, default_value_t = 50)]
         interval: u64,
         /// ile identycznych odczytów OCR przed czytaniem (2 = tekst "pisany" literka po literce)
         #[arg(long, default_value_t = 1)]
@@ -122,24 +124,6 @@ struct SourceArgs {
     /// watch + --image: co ile ms zmieniać obraz
     #[arg(long, default_value_t = 4000)]
     image_ms: u64,
-}
-
-/// Where frames come from: the real screen or a replay of images (offline tests).
-enum Frames {
-    Screen(Capturer),
-    Replay { imgs: Vec<image::RgbaImage>, every: Duration, start: Instant },
-}
-
-impl Frames {
-    fn grab(&self) -> Result<image::RgbaImage> {
-        match self {
-            Frames::Screen(c) => c.grab(),
-            Frames::Replay { imgs, every, start } => {
-                let i = (start.elapsed().as_millis() / every.as_millis().max(1)) as usize % imgs.len();
-                Ok(imgs[i].clone())
-            }
-        }
-    }
 }
 
 #[derive(Args, Clone)]
@@ -413,8 +397,8 @@ fn bench(
         }
     }
     println!("\n== Szacowane opóźnienie: tekst pojawia się -> słychać głos ==");
-    println!("(średnio pół interwału 100 ms czekania na zrzut + zrzut + OCR + start TTS, mediany)");
-    let base = 50.0 + cap_st.median().unwrap_or(0.0) + ocr_st.median().unwrap_or(0.0);
+    println!("(średnio pół interwału 50 ms czekania na zrzut + zrzut + OCR + start TTS, mediany)");
+    let base = 25.0 + cap_st.median().unwrap_or(0.0) + ocr_st.median().unwrap_or(0.0);
     for (desc, st) in &rows {
         if let Some(m) = st.median() {
             println!("  {:<60} ~{:>6.0} ms", desc, base + m);
@@ -480,7 +464,7 @@ fn watch(o: WatchOpts) -> Result<()> {
     };
     let region = o.src.region.or_else(|| preset.as_ref().and_then(|p| p.region()));
     let interval_ms = match preset.as_ref().and_then(|p| p.CAPTURE_INTERVAL) {
-        Some(s) if o.interval == 100 => (s * 1000.0) as u64,
+        Some(s) if o.interval == 50 => (s * 1000.0) as u64,
         _ => o.interval,
     };
     let interval = Duration::from_millis(interval_ms.max(10));
@@ -500,7 +484,7 @@ fn watch(o: WatchOpts) -> Result<()> {
     };
     let names: Vec<String> = lib.as_ref().map(|l| l.names.clone()).unwrap_or_default();
 
-    let (cap, src_desc) = if !o.src.image.is_empty() {
+    let (spec, src_desc) = if !o.src.image.is_empty() {
         let imgs = o
             .src
             .image
@@ -508,24 +492,23 @@ fn watch(o: WatchOpts) -> Result<()> {
             .map(|p| Ok(image::open(p).with_context(|| format!("open {}", p.display()))?.to_rgba8()))
             .collect::<Result<Vec<_>>>()?;
         let d = format!("{} obrazów co {} ms (replay)", imgs.len(), o.src.image_ms);
-        (Frames::Replay { imgs, every: Duration::from_millis(o.src.image_ms), start: Instant::now() }, d)
+        (FrameSpec::Replay { imgs, every: Duration::from_millis(o.src.image_ms) }, d)
     } else {
         let region =
             region.context("podaj --region x,y,w,h albo --preset (obszar: `gamereader-rs pick`)")?;
-        (Frames::Screen(Capturer::new(Some(region))?), format!("ekran {region}"))
+        (FrameSpec::Screen(region), format!("ekran {region}"))
     };
-    let mut ocr = Ocr::new(&o.ocr.opts())?;
-    // warm-up: the first OCR call loads models (100-300 ms, once ever up to seconds)
-    if let Ok(img) = cap.grab() {
-        let t = Instant::now();
-        let _ = ocr.recognize(&img);
-        println!("Rozgrzewka OCR: {:.0} ms", ms(t.elapsed()));
-    }
+    // TTS first: the OCR warm-up below is the slow part and must not count as a first event
     let mut speaker = Speaker::new(o.tts.cfg())?;
     let files = if lib.is_some() { Some(FilePlayer::new()?) } else { None };
+    let mut pipe = Pipeline::start(spec, o.ocr.opts(), interval, o.diff)?;
 
-    println!("Źródło: {src_desc}, interwał {} ms, stabilność {}", interval.as_millis(), o.stable);
-    println!("OCR: {}", ocr.describe());
+    println!(
+        "Źródło: {src_desc}, interwał {} ms, stabilność {} | wątki: zrzut + OCR + główny (głos)",
+        interval.as_millis(),
+        o.stable
+    );
+    println!("OCR: {} (rozgrzewka {:.0} ms)", pipe.ocr_desc, pipe.warmup_ms);
     println!("TTS: {}", speaker.describe());
     if let Some(l) = &lib {
         println!(
@@ -543,13 +526,11 @@ fn watch(o: WatchOpts) -> Result<()> {
     }
 
     let debug = std::env::var("GRR_DEBUG").is_ok();
-    let mut prev_thumb: Option<Vec<u8>> = None;
     let mut candidate: Option<(String, u32)> = None;
     let mut last_spoken = String::new();
     let mut pending: Vec<Pending> = vec![];
-    let (mut st_cap, mut st_ocr, mut st_tts, mut st_total) =
+    let (mut st_ocr, mut st_queue, mut st_tts, mut st_total) =
         (Stats(vec![]), Stats(vec![]), Stats(vec![]), Stats(vec![]));
-    let mut frames = 0u64;
     let mut ocr_calls = 0u64;
     let mut event_no = 0u64;
     let mut reported = 0u64;
@@ -561,83 +542,69 @@ fn watch(o: WatchOpts) -> Result<()> {
                 break;
             }
         }
-        let t0 = Instant::now();
-        let img = match cap.grab() {
-            Ok(i) => i,
-            Err(e) => {
-                eprintln!("zrzut: {e}");
-                pump(interval);
-                continue;
-            }
-        };
-        let cap_ms = ms(t0.elapsed());
-        st_cap.0.push(cap_ms);
-        frames += 1;
-        let th = capture::thumbnail(&img);
-        let changed = prev_thumb.as_ref().map_or(true, |p| capture::thumb_diff(p, &th) > o.diff);
-        prev_thumb = Some(th);
-
-        if changed || candidate.as_ref().is_some_and(|c| c.1 < o.stable) {
-            let t1 = Instant::now();
-            let lines = ocr.recognize(&img)?;
-            let ocr_ms = ms(t1.elapsed());
+        while let Ok(r) = pipe.rx.try_recv() {
+            let (t0, cap_ms, ocr_ms) = (r.t0, r.cap_ms, r.ocr_ms);
             st_ocr.0.push(ocr_ms);
+            st_queue.0.push(r.queue_ms);
             ocr_calls += 1;
-            let mut text = normalize_ws(&join_lines(&lines));
+            let mut text = normalize_ws(&join_lines(&r.lines));
             if strip_names {
                 text = remove_character_name(&text, &names);
             }
             if debug {
-                eprintln!("  [debug] changed={changed} ocr {ocr_ms:.0} ms «{text}»");
+                eprintln!("  [debug] changed={} kolejka {:.0} ms ocr {ocr_ms:.0} ms «{text}»", r.changed, r.queue_ms);
             }
             if text.is_empty() || is_garbage(&text) {
                 candidate = None;
-            } else {
-                let n = match &candidate {
-                    Some((c, n)) if *c == text => n + 1, // identical read = text stopped changing
-                    _ => 1,
-                };
-                candidate = Some((text.clone(), n));
-                if n == o.stable && ratio(&text, &last_spoken) < 92.0 {
-                    last_spoken = text.clone();
-                    event_no += 1;
-                    let mut handled = false;
-                    if let Some(l) = lib.as_mut() {
-                        if let Some(m) = l.find(&text) {
-                            if let Some(a) = &m.audio {
-                                speaker.stop();
-                                files.as_ref().unwrap().play(a)?;
-                                let total = ms(t0.elapsed());
-                                println!(
-                                    "[{event_no}] PLIK linia {} ({:.0}%) | zrzut {:.0} ms | OCR {:.0} ms | razem {:.0} ms  «{}»",
-                                    m.index + 1,
-                                    m.score,
-                                    cap_ms,
-                                    ocr_ms,
-                                    total,
-                                    m.line
-                                );
-                                st_total.0.push(total);
-                                reported += 1;
-                                handled = true;
-                            }
-                        }
-                        if !handled && o.no_fallback {
-                            println!("[{event_no}] brak dopasowania w bibliotece: «{text}»");
-                            handled = true;
-                        }
-                    }
-                    if !handled {
-                        if let Some(f) = &files {
-                            f.stop();
-                        }
-                        let ticket = speaker.speak(&text)?;
-                        pending.clear(); // the new utterance interrupted the old one
-                        pending.push(Pending { ticket, no: event_no, t0, cap_ms, ocr_ms, text });
+                continue;
+            }
+            let n = match &candidate {
+                Some((c, n)) if *c == text => n + 1, // identical read = text stopped changing
+                _ => 1,
+            };
+            candidate = Some((text.clone(), n));
+            if n != o.stable || ratio(&text, &last_spoken) >= 92.0 {
+                continue;
+            }
+            last_spoken = text.clone();
+            event_no += 1;
+            let mut handled = false;
+            if let Some(l) = lib.as_mut() {
+                if let Some(m) = l.find(&text) {
+                    if let Some(a) = &m.audio {
+                        speaker.stop();
+                        files.as_ref().unwrap().play(a)?;
+                        let total = ms(t0.elapsed());
+                        println!(
+                            "[{event_no}] PLIK linia {} ({:.0}%) | zrzut {:.0} ms | OCR {:.0} ms | razem {:.0} ms  «{}»",
+                            m.index + 1,
+                            m.score,
+                            cap_ms,
+                            ocr_ms,
+                            total,
+                            m.line
+                        );
+                        st_total.0.push(total);
+                        reported += 1;
+                        handled = true;
                     }
                 }
+                if !handled && o.no_fallback {
+                    println!("[{event_no}] brak dopasowania w bibliotece: «{text}»");
+                    handled = true;
+                }
+            }
+            if !handled {
+                if let Some(f) = &files {
+                    f.stop();
+                }
+                let ticket = speaker.speak(&text)?;
+                pending.clear(); // the new utterance interrupted the old one
+                pending.push(Pending { ticket, no: event_no, t0, cap_ms, ocr_ms, text });
             }
         }
+        // ask the capture thread for re-reads while the text is not yet stable
+        pipe.want_more.store(candidate.as_ref().is_some_and(|c| c.1 < o.stable), Ordering::Relaxed);
 
         for p in pending.iter_mut() {
             p.ticket.poll();
@@ -667,14 +634,20 @@ fn watch(o: WatchOpts) -> Result<()> {
                 stop_at = Some(Instant::now() + Duration::from_secs(3)); // let the last line play a bit
             }
         }
-
-        let spent = t0.elapsed();
-        pump(interval.saturating_sub(spent).max(Duration::from_millis(1)));
+        // main thread only reacts to results and keeps the OS run loop alive
+        pump(Duration::from_millis(2));
     }
+    pipe.shutdown();
+    let st_cap = Stats(pipe.cap_times.lock().unwrap().clone());
+    let frames = pipe.frames.load(Ordering::Relaxed);
 
     println!("\n== Podsumowanie ==");
-    println!("klatek {frames}, wywołań OCR {ocr_calls} (reszta pominięta przez diff klatek)");
+    println!(
+        "klatek {frames}, wywołań OCR {ocr_calls} (reszta pominięta przez diff klatek), zastąpionych nowszą klatką {}",
+        pipe.dropped.load(Ordering::Relaxed)
+    );
     println!("zrzut        {}", st_cap.fmt());
+    println!("kolejka OCR  {}", st_queue.fmt());
     println!("OCR          {}", st_ocr.fmt());
     println!("TTS->dźwięk  {}", st_tts.fmt());
     println!("razem        {}", st_total.fmt());
