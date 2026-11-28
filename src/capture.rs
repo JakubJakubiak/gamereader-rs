@@ -75,6 +75,117 @@ impl Capturer {
         };
         Ok(img)
     }
+
+    /// GPU capture: a compositor-fed frame stream (macOS ScreenCaptureKit, Windows DXGI
+    /// Desktop Duplication). Frames only arrive when the screen changes, already cropped.
+    pub fn stream(&self, fps: u32) -> Result<GpuStream> {
+        let mut opts = xcap::VideoRecorderOptions::default().fps(fps).captures_cursor(false);
+        if let Some((x, y, w, h)) = self.rel {
+            opts = opts.region(xcap::CaptureRegion { x, y, width: w, height: h });
+        }
+        let started = std::time::Instant::now();
+        let (rec, rx) = self.monitor.video_recorder_with_options(opts)?;
+        rec.start()?;
+        Ok(GpuStream { _rec: rec, rx, started })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum CaptureMode {
+    /// zrzut przez GPU/kompozytor (ScreenCaptureKit / DXGI) — mniej CPU, klatki tylko przy zmianie
+    Gpu,
+    /// klasyczny zrzut na żądanie (CGWindowList / GDI) co interwał
+    Cpu,
+}
+
+pub struct GpuStream {
+    _rec: xcap::VideoRecorder,
+    rx: std::sync::mpsc::Receiver<xcap::Frame>,
+    started: std::time::Instant,
+}
+
+pub enum StreamRecv {
+    /// image + age of the frame (from compositor timestamp to now)
+    Frame(RgbaImage, std::time::Duration),
+    Timeout,
+    Closed,
+}
+
+impl GpuStream {
+    pub fn recv(&self, timeout: std::time::Duration) -> StreamRecv {
+        use std::sync::mpsc::RecvTimeoutError;
+        match self.rx.recv_timeout(timeout) {
+            Ok(mut f) => {
+                // keep only the newest frame if several queued up
+                while let Ok(n) = self.rx.try_recv() {
+                    f = n;
+                }
+                let age = self.started.elapsed().saturating_sub(f.timestamp);
+                match RgbaImage::from_raw(f.width, f.height, f.raw) {
+                    Some(img) => StreamRecv::Frame(img, age),
+                    None => StreamRecv::Timeout,
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => StreamRecv::Timeout,
+            Err(RecvTimeoutError::Disconnected) => StreamRecv::Closed,
+        }
+    }
+}
+
+/// Capture one application window (even when covered by other windows on macOS).
+/// `crop` is relative to the window, in the same units as window coordinates.
+pub struct WindowCapturer {
+    window: xcap::Window,
+    crop: Option<Region>,
+    pub title: String,
+}
+
+impl WindowCapturer {
+    pub fn find(query: &str, crop: Option<Region>) -> Result<Self> {
+        let q = query.to_lowercase();
+        let w = xcap::Window::all()?
+            .into_iter()
+            .filter(|w| !w.is_minimized().unwrap_or(true))
+            .find(|w| {
+                w.title().unwrap_or_default().to_lowercase().contains(&q)
+                    || w.app_name().unwrap_or_default().to_lowercase().contains(&q)
+            })
+            .ok_or_else(|| anyhow!("nie znaleziono okna pasującego do «{query}» (lista: `gamereader-rs windows`)"))?;
+        let title = format!("{} — {}", w.app_name().unwrap_or_default(), w.title().unwrap_or_default());
+        Ok(Self { window: w, crop, title })
+    }
+
+    pub fn grab(&self) -> Result<RgbaImage> {
+        let img = self.window.capture_image()?;
+        let Some(c) = self.crop else { return Ok(img) };
+        // window image is in pixels; crop is in window units (points on macOS)
+        let scale = img.width() as f32 / self.window.width()?.max(1) as f32;
+        let x = ((c.x.max(0) as f32) * scale) as u32;
+        let y = ((c.y.max(0) as f32) * scale) as u32;
+        let x = x.min(img.width().saturating_sub(1));
+        let y = y.min(img.height().saturating_sub(1));
+        let w = ((c.w as f32 * scale) as u32).min(img.width() - x).max(1);
+        let h = ((c.h as f32 * scale) as u32).min(img.height() - y).max(1);
+        Ok(image::imageops::crop_imm(&img, x, y, w, h).to_image())
+    }
+}
+
+pub fn list_windows() -> Result<()> {
+    for w in xcap::Window::all()? {
+        if w.is_minimized().unwrap_or(false) {
+            continue;
+        }
+        println!(
+            "{:<24} {:<40} pos={},{} size={}x{}",
+            w.app_name().unwrap_or_default(),
+            w.title().unwrap_or_default(),
+            w.x().unwrap_or(0),
+            w.y().unwrap_or(0),
+            w.width().unwrap_or(0),
+            w.height().unwrap_or(0)
+        );
+    }
+    Ok(())
 }
 
 pub fn list_monitors() -> Result<()> {

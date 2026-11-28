@@ -51,6 +51,10 @@ zrzut obszaru (xcap) ──► diff klatki (miniatura 96px; brak zmian = brak OC
 | Zrzut obszaru 920×170 pt (1840×340 px Retina) | **13–26 ms** |
 | **Żywy ekran (Chrome + `fake_game.html`), `watch`** | **59–79 ms, mediana 65 ms** od klatki do głosu (+ ~50 ms na interwał) |
 | **Potok wątków (interwał 50 ms), żywy ekran** | **52–74 ms, mediana 71 ms**, +~25 ms czekania na zrzut; ~18 kl./s, **~7,5% jednego rdzenia** |
+| Zrzut `--capture cpu` (CGWindowList) | 13–20 ms na klatkę, ~18 klatek/s także gdy nic się nie zmienia |
+| Zrzut `--capture gpu` (ScreenCaptureKit / DXGI) | **~1,5 ms** od zmiany do klatki; gdy ekran stoi, **zero klatek** (7 vs 243 w 12 s) |
+| Całość `gpu` vs `cpu` (żywy ekran) | 53–88 ms vs 66–122 ms; OCR bywa wolniejszy po bezczynności (CPU zwalnia zegar) |
+| `--window` (okno zasłonięte innym oknem) | działa; zrzut okna 15–30 ms, razem 88–92 ms |
 | Zmniejszanie obrazu przed OCR | nie pomaga (Vision ~40–50 ms niezależnie od skali) |
 | Napisy literka po literce, `--stable 2` | ~70 ms po dopisaniu ostatniej litery + 1 interwał (100 ms) |
 
@@ -69,6 +73,7 @@ cargo build --release
 B=./target/release/gamereader-rs
 
 $B monitors                      # monitory i współrzędne
+$B windows                       # okna (do --window)
 $B pick                          # wybór obszaru myszką → --region x,y,w,h
 $B langs                         # języki OCR
 $B voices --lang pl              # głosy systemowe
@@ -79,6 +84,10 @@ $B bench --image testdata/dialog2.png --tts system
 
 # gra: czytaj na żywo
 $B watch --region 40,40,900,150 --strip-names
+# zrzut przez CPU zamiast GPU (domyślnie gpu)
+$B watch --region 40,40,900,150 --capture cpu
+# samo okno gry (działa też, gdy jest zasłonięte); --region = obszar w oknie
+$B watch --window "Nazwa gry" --region 30,30,920,190
 # napisy literka po literce
 $B watch --region 40,40,900,150 --stable 2
 # stary preset GameReadera (obszar + dialogi + audio + imiona)

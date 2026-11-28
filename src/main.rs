@@ -5,7 +5,7 @@ mod pipeline;
 mod tts;
 
 use anyhow::{bail, Context, Result};
-use capture::{Capturer, Region};
+use capture::{CaptureMode, Capturer, Region};
 use clap::{Args, Parser, Subcommand};
 use library::{is_garbage, normalize_ws, ratio, remove_character_name, Library, Preset};
 use ocr::{join_lines, Ocr, OcrOptions};
@@ -27,6 +27,8 @@ struct Cli {
 enum Cmd {
     /// Lista monitorów i ich współrzędnych
     Monitors,
+    /// Lista okien (do --window)
+    Windows,
     /// Wybierz obszar myszką (2 rogi + Enter); wypisuje x,y,w,h
     Pick,
     /// Języki obsługiwane przez systemowy OCR
@@ -118,6 +120,12 @@ struct SourceArgs {
     /// obszar ekranu x,y,w,h (globalne współrzędne; mac = punkty, Windows = piksele)
     #[arg(long)]
     region: Option<Region>,
+    /// sposób zrzutu: gpu (domyślnie, mniej CPU) albo cpu
+    #[arg(long, value_enum, default_value = "gpu")]
+    capture: CaptureMode,
+    /// przechwytuj samo okno (fragment tytułu lub nazwy aplikacji); --region staje się wtedy obszarem w oknie
+    #[arg(long)]
+    window: Option<String>,
     /// obraz z dysku zamiast ekranu (watch: można podać kilka po przecinku = symulacja zmieniających się dialogów)
     #[arg(long, value_delimiter = ',')]
     image: Vec<PathBuf>,
@@ -272,6 +280,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Monitors => capture::list_monitors()?,
+        Cmd::Windows => capture::list_windows()?,
         Cmd::Pick => {
             let r = capture::pick_region()?;
             println!("\nObszar: --region {r}");
@@ -366,7 +375,27 @@ fn bench(
             let _ = c.grab()?;
             cap_st.0.push(ms(t.elapsed()));
         }
-        println!("Zrzut obszaru {}x{}: {}", img.width(), img.height(), cap_st.fmt());
+        println!("Zrzut CPU obszaru {}x{}: {}", img.width(), img.height(), cap_st.fmt());
+        // GPU stream: frames come only when the screen changes; we report delivery age and fps
+        if let Some(r) = src.region {
+            match Capturer::new(Some(r)).and_then(|c| c.stream(30)) {
+                Ok(stream) => {
+                    let mut ages = Stats(vec![]);
+                    let t = Instant::now();
+                    while t.elapsed() < Duration::from_secs(3) {
+                        if let capture::StreamRecv::Frame(_, age) = stream.recv(Duration::from_millis(200)) {
+                            ages.0.push(ms(age));
+                        }
+                    }
+                    println!(
+                        "Zrzut GPU (strumień 30 fps, 3 s): {} klatek; wiek klatki przy odbiorze: {}",
+                        ages.0.len(),
+                        ages.fmt()
+                    );
+                }
+                Err(e) => println!("Zrzut GPU: niedostępny ({e:#})"),
+            }
+        }
     }
     let t = Instant::now();
     let mut eng = Ocr::new(&ocr.opts())?;
@@ -493,10 +522,14 @@ fn watch(o: WatchOpts) -> Result<()> {
             .collect::<Result<Vec<_>>>()?;
         let d = format!("{} obrazów co {} ms (replay)", imgs.len(), o.src.image_ms);
         (FrameSpec::Replay { imgs, every: Duration::from_millis(o.src.image_ms) }, d)
+    } else if let Some(q) = &o.src.window {
+        let d = format!("okno «{q}»{} (cpu)", region.map(|r| format!(", obszar w oknie {r}")).unwrap_or_default());
+        (FrameSpec::Window { query: q.clone(), crop: region }, d)
     } else {
         let region =
-            region.context("podaj --region x,y,w,h albo --preset (obszar: `gamereader-rs pick`)")?;
-        (FrameSpec::Screen(region), format!("ekran {region}"))
+            region.context("podaj --region x,y,w,h, --window albo --preset (obszar: `gamereader-rs pick`)")?;
+        let mode = o.src.capture;
+        (FrameSpec::Screen { region, mode }, format!("ekran {region} ({mode:?})"))
     };
     // TTS first: the OCR warm-up below is the slow part and must not count as a first event
     let mut speaker = Speaker::new(o.tts.cfg())?;

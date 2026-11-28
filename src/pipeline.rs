@@ -13,7 +13,7 @@
 //! ```
 //! Capture never waits for OCR, and OCR always works on the freshest frame.
 
-use crate::capture::{thumb_diff, thumbnail, Capturer, Region};
+use crate::capture::{thumb_diff, thumbnail, CaptureMode, Capturer, GpuStream, Region, StreamRecv, WindowCapturer};
 use crate::ocr::{Ocr, OcrLine, OcrOptions};
 use anyhow::{anyhow, Result};
 use image::RgbaImage;
@@ -24,12 +24,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub enum FrameSpec {
-    Screen(Region),
+    Screen { region: Region, mode: CaptureMode },
+    Window { query: String, crop: Option<Region> },
     Replay { imgs: Vec<RgbaImage>, every: Duration },
 }
 
 struct Frame {
-    img: RgbaImage,
+    img: Arc<RgbaImage>,
     t0: Instant,
     cap_ms: f64,
     changed: bool,
@@ -79,8 +80,21 @@ impl Pipeline {
             let (cap_ready_tx, cap_ready_rx) = channel::<Result<()>>();
             let h = std::thread::Builder::new().name("capture".into()).spawn(move || {
                 let src = match spec {
-                    FrameSpec::Screen(r) => match Capturer::new(Some(r)) {
-                        Ok(c) => Source::Screen(c),
+                    FrameSpec::Screen { region, mode } => match Capturer::new(Some(region)).and_then(|c| match mode {
+                        CaptureMode::Gpu => {
+                            let fps = (1000 / interval.as_millis().max(1) as u32).clamp(1, 60);
+                            c.stream(fps).map(Source::Gpu)
+                        }
+                        CaptureMode::Cpu => Ok(Source::Screen(c)),
+                    }) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = cap_ready_tx.send(Err(e));
+                            return;
+                        }
+                    },
+                    FrameSpec::Window { query, crop } => match WindowCapturer::find(&query, crop) {
+                        Ok(w) => Source::Window(w),
                         Err(e) => {
                             let _ = cap_ready_tx.send(Err(e));
                             return;
@@ -90,36 +104,70 @@ impl Pipeline {
                 };
                 let _ = cap_ready_tx.send(Ok(()));
                 let mut prev: Option<Vec<u8>> = None;
+                let mut last: Option<Arc<RgbaImage>> = None;
                 while !stop.load(Ordering::Relaxed) {
-                    let t0 = Instant::now();
-                    match src.grab() {
-                        Ok(img) => {
-                            let cap_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let t_loop = Instant::now();
+                    // (image, capture start, capture/delivery ms, fresh frame?)
+                    let got: Option<(Arc<RgbaImage>, Instant, f64, bool)> = match &src {
+                        Source::Gpu(stream) => match stream.recv(interval) {
+                            StreamRecv::Frame(img, age) => {
+                                let now = Instant::now();
+                                let t0 = now.checked_sub(age).unwrap_or(now);
+                                Some((Arc::new(img), t0, age.as_secs_f64() * 1000.0, true))
+                            }
+                            // static screen: no new frames; re-send the last one if a re-read is wanted
+                            StreamRecv::Timeout => {
+                                if want_more.load(Ordering::Relaxed) {
+                                    last.clone().map(|i| (i, Instant::now(), 0.0, false))
+                                } else {
+                                    None
+                                }
+                            }
+                            StreamRecv::Closed => {
+                                eprintln!("strumień GPU zamknięty");
+                                break;
+                            }
+                        },
+                        other => match other.grab() {
+                            Ok(img) => Some((Arc::new(img), t_loop, t_loop.elapsed().as_secs_f64() * 1000.0, true)),
+                            Err(e) => {
+                                eprintln!("zrzut: {e}");
+                                None
+                            }
+                        },
+                    };
+                    if let Some((img, t0, cap_ms, fresh)) = got {
+                        let changed = if fresh {
                             frames.fetch_add(1, Ordering::Relaxed);
                             if let Ok(mut v) = cap_times.lock() {
                                 v.push(cap_ms);
                             }
                             let th = thumbnail(&img);
-                            let changed = prev.as_ref().map_or(true, |p| thumb_diff(p, &th) > diff);
+                            let ch = prev.as_ref().map_or(true, |p| thumb_diff(p, &th) > diff);
                             prev = Some(th);
-                            if changed || want_more.load(Ordering::Relaxed) {
-                                let (m, cv) = &*slot;
-                                let mut g = m.lock().unwrap();
-                                if let Some(old) = g.as_ref() {
-                                    // keep "changed" if the replaced frame carried it
+                            last = Some(img.clone());
+                            ch
+                        } else {
+                            false
+                        };
+                        if changed || want_more.load(Ordering::Relaxed) {
+                            let (m, cv) = &*slot;
+                            let mut g = m.lock().unwrap();
+                            let ch = match g.as_ref() {
+                                Some(old) => {
                                     dropped.fetch_add(1, Ordering::Relaxed);
-                                    let ch = changed || old.changed;
-                                    *g = Some(Frame { img, t0, cap_ms, changed: ch });
-                                } else {
-                                    *g = Some(Frame { img, t0, cap_ms, changed });
+                                    changed || old.changed // keep "changed" if the replaced frame carried it
                                 }
-                                cv.notify_one();
-                            }
+                                None => changed,
+                            };
+                            *g = Some(Frame { img, t0, cap_ms, changed: ch });
+                            cv.notify_one();
                         }
-                        Err(e) => eprintln!("zrzut: {e}"),
                     }
-                    let spent = t0.elapsed();
-                    std::thread::sleep(interval.saturating_sub(spent).max(Duration::from_millis(1)));
+                    if !matches!(src, Source::Gpu(_)) {
+                        let spent = t_loop.elapsed();
+                        std::thread::sleep(interval.saturating_sub(spent).max(Duration::from_millis(1)));
+                    }
                 }
             })?;
             cap_ready_rx.recv().map_err(|_| anyhow!("wątek zrzutu padł"))??;
@@ -212,14 +260,18 @@ impl Drop for Pipeline {
 }
 
 enum Source {
+    Gpu(GpuStream),
     Screen(Capturer),
+    Window(WindowCapturer),
     Replay { imgs: Vec<RgbaImage>, every: Duration, start: Instant },
 }
 
 impl Source {
     fn grab(&self) -> Result<RgbaImage> {
         match self {
+            Source::Gpu(_) => unreachable!("GPU source is stream-driven"),
             Source::Screen(c) => c.grab(),
+            Source::Window(w) => w.grab(),
             Source::Replay { imgs, every, start } => {
                 let i = (start.elapsed().as_millis() / every.as_millis().max(1)) as usize % imgs.len();
                 Ok(imgs[i].clone())
