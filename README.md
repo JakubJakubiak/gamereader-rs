@@ -68,15 +68,21 @@ a prototyp go nie obchodzi.
 
 ## Okno programu (GUI)
 
+![GameReader w trakcie czytania](docs/gui-czytanie.png)
+
+![Wybór, co czytać: ekrany i okna z podglądem](docs/gui-wybor-zrodla.png)
+
 Uruchom bez argumentów (`gamereader-rs` albo dwuklik na `.exe`):
 
-- **Co czytać:** „Fragment ekranu” → *Zaznacz obszar na ekranie* (okno się chowa, robi zrzut, a potem na pełnym ekranie przeciągasz ramkę) albo „Okno gry” → wybór okna z listy i opcjonalnie *Zaznacz obszar w oknie*.
+- **Co czytać:** *Wybierz, co czytać…* otwiera okno z podglądem ekranów i okien (jak udostępnianie ekranu w przeglądarce). Dla ekranu program chowa się, robi zrzut i na pełnym ekranie obrysowujesz miejsce z napisami; dla okna zaznaczasz fragment na jego zrzucie albo czytasz całe okno (działa też, gdy jest zasłonięte).
 - **Zrzut:** GPU / CPU.
 - **Głos:** System / Piper / OpenAI / ElevenLabs, głos, tempo, język.
 - **Czytanie:** interwał, stabilność (napisy literka po literce), czułość zmian, usuwanie imion, powiększenie.
 - **Biblioteka starego GameReadera:** plik dialogów, folder audio, imiona, wczytanie presetu `.json`.
 - **Start / Stop / Powtórz / Przerwij mowę**, podgląd tego, co widzi program, rozpoznany tekst i dziennik z czasami.
 - Ustawienia zapisują się same.
+- Wygląd: ciemny motyw z akcentem w kolorze klasycznych napisów w grach, Inter + Space Grotesk (osadzone, licencja OFL).
+- Zrzuty do README: `GRR_SCREENSHOT=docs GRR_DEMO_IMAGES=testdata/dialog1.png,testdata/dialog2.png GRR_AUTOSTART_WINDOW="Moja gra (demo)" gamereader-rs` (program sam robi zrzut swojego okna i się zamyka).
 
 ## Komendy
 

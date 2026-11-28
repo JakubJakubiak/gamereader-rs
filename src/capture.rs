@@ -335,3 +335,61 @@ pub fn window_infos() -> Vec<WindowInfo> {
     v.dedup_by(|a, b| a.label() == b.label());
     v
 }
+
+/// One entry in the "what to read" picker, with a small preview image.
+pub struct SourceThumb {
+    pub kind: ThumbKind,
+    pub img: Option<RgbaImage>,
+}
+
+#[derive(Clone)]
+pub enum ThumbKind {
+    Monitor(MonitorInfo),
+    Window(WindowInfo),
+}
+
+fn shrink(img: &RgbaImage, max_w: u32) -> RgbaImage {
+    if img.width() <= max_w {
+        return img.clone();
+    }
+    let h = (img.height() as u64 * max_w as u64 / img.width() as u64).max(1) as u32;
+    image::imageops::thumbnail(img, max_w, h)
+}
+
+/// Capture previews of every monitor and window on a background thread; each one is sent
+/// as soon as it is ready so the picker fills in progressively.
+pub fn spawn_thumbs(max_w: u32, tx: std::sync::mpsc::Sender<SourceThumb>, wake: impl Fn() + Send + 'static) {
+    std::thread::Builder::new()
+        .name("thumbs".into())
+        .spawn(move || {
+            for m in monitor_infos() {
+                let img = grab_monitor(&m).ok().map(|i| shrink(&i, max_w));
+                if tx.send(SourceThumb { kind: ThumbKind::Monitor(m), img }).is_err() {
+                    return;
+                }
+                wake();
+            }
+            const SKIP: [&str; 5] = ["Window Server", "Dock", "WindowManager", "Centrum powiadomień", "Notification Center"];
+            let me = std::process::id();
+            for w in xcap::Window::all().unwrap_or_default() {
+                if w.is_minimized().unwrap_or(false) || w.pid().ok() == Some(me) {
+                    continue;
+                }
+                let info = WindowInfo {
+                    app: w.app_name().unwrap_or_default(),
+                    title: w.title().unwrap_or_default(),
+                    w: w.width().unwrap_or(0),
+                    h: w.height().unwrap_or(0),
+                };
+                if info.w < 200 || info.h < 100 || SKIP.contains(&info.app.as_str()) {
+                    continue;
+                }
+                let img = w.capture_image().ok().map(|i| shrink(&i, max_w));
+                if tx.send(SourceThumb { kind: ThumbKind::Window(info), img }).is_err() {
+                    return;
+                }
+                wake();
+            }
+        })
+        .ok();
+}
