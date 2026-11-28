@@ -1,0 +1,9 @@
+GameReader-rs 0.1.0 (prototyp) - Windows 10/11 x64
+
+1. Polski OCR (raz): PowerShell jako administrator:
+   Add-WindowsCapability -Online -Name "Language.OCR~~~pl-PL~0.0.1.0"
+2. Uruchom gamereader-rs.exe (dwuklik) -> okno programu.
+3. "Wybierz, co czytać..." -> ekran albo okno gry -> obrysuj miejsce z napisami -> Start.
+
+Test bez gry: otworz tools\fake_game.html w przegladarce i wybierz to okno.
+Komendy w terminalu: gamereader-rs.exe --help

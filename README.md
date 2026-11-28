@@ -128,6 +128,12 @@ Symulator gry do testów na ekranie: otwórz `tools/fake_game.html` w przegląda
 | `openai` | płatny | `OPENAI_API_KEY`; domyślnie `gpt-4o-mini-tts`, strumień PCM |
 | `elevenlabs` | płatny | `ELEVENLABS_API_KEY`; domyślnie `eleven_flash_v2_5`, strumień PCM; `--voice` = voice_id |
 
+## Pobieranie i wydania
+
+Gotowe paczki (Windows x64, macOS Apple Silicon) są w zakładce **Releases** repo.
+Nowe wydanie: `git tag -a v0.2.0 -m "..." && git push origin v0.2.0` — CI zbuduje obie paczki i sam opublikuje release.
+Każdy zwykły push też buduje paczki (`dev-<sha>`) jako artefakty w zakładce Actions.
+
 ## Build
 
 - macOS: `cargo build --release` (uprawnienie **Nagrywanie ekranu** dla terminala).

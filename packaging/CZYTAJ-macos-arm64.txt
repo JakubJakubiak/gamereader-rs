@@ -1,0 +1,10 @@
+GameReader-rs 0.1.0 (prototyp) - macOS, Apple Silicon
+
+1. Program nie jest podpisany. Po rozpakowaniu w Terminalu:
+   xattr -dr com.apple.quarantine GameReader-rs
+2. Uruchom: ./gamereader-rs  (otworzy okno programu)
+3. Przy pierwszym zrzucie macOS poprosi o zgode na "Nagrywanie ekranu" - zezwol i uruchom ponownie.
+4. "Wybierz, co czytać..." -> ekran albo okno gry -> obrysuj miejsce z napisami -> Start.
+
+Test bez gry: otworz tools/fake_game.html w przegladarce.
+Komendy w terminalu: ./gamereader-rs --help
